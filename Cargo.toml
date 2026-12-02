@@ -1,0 +1,26 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/node"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["XandVault"]
+
+[workspace.dependencies]
+tokio = { version = "1.52.2", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1.0.102"
+thiserror = "2"
+chrono = { version = "0.4.44", features = ["serde"] }
+uuid = { version = "1.23.1", features = ["v4"] }
+reqwest = { version = "0.13.3", default-features = false, features = ["json", "rustls"] }
+sqlx = { version = "0.8.6", features = ["sqlite", "runtime-tokio-rustls", "macros", "chrono"] }
+walkdir = "2"
+regex = "1"
+blake3 = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+urlencoding = "2"
+base64 = "0.22"

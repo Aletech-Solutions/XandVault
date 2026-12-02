@@ -1,0 +1,26 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Node data / runtime
+/.testdata
+/.testgames
+config.json
+vault.db
+vault.db-*
+/staging
+
+# Frontend
+crates/node/web/node_modules
+crates/node/web/dist
+crates/node/web/.vite
+
+# Staged rclone binaries for deployment to remote nodes (large binaries,
+# fetch from https://rclone.org/downloads/ instead of committing).
+/deploy
+
+# Env / editor
+.env
+.DS_Store
+.idea
+.vscode

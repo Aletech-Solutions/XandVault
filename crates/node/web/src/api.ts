@@ -180,6 +180,17 @@ export const api = {
       external_id,
       force,
     }),
+  updateGame: (
+    id: string,
+    patch: {
+      title?: string;
+      description?: string;
+      genres?: string[];
+      developers?: string[];
+      publishers?: string[];
+      release_year?: number;
+    },
+  ) => req<Game>("PATCH", `/games/${id}`, patch),
   uploadGameImage: (id: string, kind: "cover" | "hero", file: File) =>
     reqUpload<Game>(`/games/${id}/image/${kind}`, file),
   archiveGame: (id: string, peer_id: string, delete_after = true) =>

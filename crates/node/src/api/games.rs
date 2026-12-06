@@ -10,7 +10,7 @@ use xandvault_core::manifest::Manifest;
 
 use super::dto::{
     ApplyMetadataRequest, ArchiveRequest, CatalogEntry, EnrichRequest, ImportGameRequest,
-    SearchMetadataRequest,
+    SearchMetadataRequest, UpdateGameRequest,
 };
 use super::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -88,6 +88,56 @@ pub async fn import(
         added_at: now,
         updated_at: now,
     };
+    db::upsert_game(state.pool(), &game).await?;
+    Ok(Json(game))
+}
+
+/// `PATCH /api/games/:id` — edit a game's details by hand (title, description,
+/// genres, developers, publishers, release year). Fields left out stay as they are.
+pub async fn update(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateGameRequest>,
+) -> ApiResult<Json<Game>> {
+    let mut game = db::get_game(state.pool(), &id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("game not found"))?;
+    fn clean_list(v: Vec<String>) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for s in v.into_iter().map(|s| s.trim().to_string()) {
+            if !s.is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+    if let Some(t) = req.title {
+        let t = t.trim().to_string();
+        if t.is_empty() {
+            return Err(ApiError::bad_request("title must not be empty"));
+        }
+        game.title = t;
+    }
+    if let Some(d) = req.description {
+        let d = d.trim().to_string();
+        game.description = if d.is_empty() { None } else { Some(d) };
+    }
+    if let Some(v) = req.genres {
+        game.genres = clean_list(v);
+    }
+    if let Some(v) = req.developers {
+        game.developers = clean_list(v);
+    }
+    if let Some(v) = req.publishers {
+        game.publishers = clean_list(v);
+    }
+    if let Some(y) = req.release_year {
+        if y != 0 && !(1950..=2100).contains(&y) {
+            return Err(ApiError::bad_request("release_year must be between 1950 and 2100 (0 clears it)"));
+        }
+        game.release_year = if y == 0 { None } else { Some(y) };
+    }
+    game.updated_at = chrono::Utc::now();
     db::upsert_game(state.pool(), &game).await?;
     Ok(Json(game))
 }

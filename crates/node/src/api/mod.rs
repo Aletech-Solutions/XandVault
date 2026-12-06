@@ -40,7 +40,10 @@ pub fn router(state: AppState, web_dir: std::path::PathBuf) -> Router {
         // Games
         .route("/games", get(games::list))
         .route("/games/import", post(games::import))
-        .route("/games/{id}", get(games::get).delete(games::delete_entry))
+        .route(
+            "/games/{id}",
+            get(games::get).patch(games::update).delete(games::delete_entry),
+        )
         .route("/games/{id}/manifest", get(games::manifest))
         .route("/games/{id}/enrich", post(games::enrich))
         .route("/games/{id}/apply-metadata", post(games::apply_metadata))

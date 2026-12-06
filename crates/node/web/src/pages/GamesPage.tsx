@@ -10,10 +10,12 @@ import {
   Cloud,
   ImagePlus,
   GalleryHorizontal,
+  Pencil,
 } from "lucide-react";
 import { api, formatBytes, type Game, type Peer } from "../api";
 import { Badge, Button, Card, EmptyState, Progress } from "../ui";
 import { MetadataSearchModal } from "../MetadataSearchModal";
+import { EditGameModal } from "../EditGameModal";
 
 export default function GamesPage() {
   const [games, setGames] = useState<Game[]>([]);
@@ -23,6 +25,7 @@ export default function GamesPage() {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [metaGame, setMetaGame] = useState<Game | null>(null);
+  const [editGame, setEditGame] = useState<Game | null>(null);
 
   async function load() {
     try {
@@ -105,6 +108,7 @@ export default function GamesPage() {
               peers={peers}
               busy={busyId === g.id}
               onSearchMetadata={() => setMetaGame(g)}
+              onEdit={() => setEditGame(g)}
               onEnrich={(force) => action(() => api.enrichGame(g.id, force), g.id)}
               onUploadImage={(kind, file) =>
                 action(() => api.uploadGameImage(g.id, kind, file), g.id)
@@ -129,6 +133,14 @@ export default function GamesPage() {
           onApplied={load}
         />
       )}
+
+      {editGame && (
+        <EditGameModal
+          game={editGame}
+          onClose={() => setEditGame(null)}
+          onSaved={load}
+        />
+      )}
     </div>
   );
 }
@@ -138,6 +150,7 @@ function GameCard({
   peers,
   busy,
   onSearchMetadata,
+  onEdit,
   onEnrich,
   onUploadImage,
   onArchive,
@@ -148,6 +161,7 @@ function GameCard({
   peers: Peer[];
   busy: boolean;
   onSearchMetadata: () => void;
+  onEdit: () => void;
   onEnrich: (force: boolean) => void;
   onUploadImage: (kind: "cover" | "hero", file: File) => void;
   onArchive: (peerId: string) => void;
@@ -193,6 +207,16 @@ function GameCard({
         )}
 
         <div className="mt-3 flex flex-wrap gap-1.5">
+          <Button
+            variant="ghost"
+            className="!px-2 !py-1"
+            onClick={onEdit}
+            disabled={busy}
+            title="Edit details by hand (title, description, genres, developers, publishers, year)"
+          >
+            <Pencil size={14} />
+          </Button>
+
           <Button
             variant="ghost"
             className="!px-2 !py-1"

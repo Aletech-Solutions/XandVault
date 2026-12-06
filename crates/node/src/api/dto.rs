@@ -99,6 +99,26 @@ pub struct ImportGameRequest {
     pub release_year: Option<i64>,
 }
 
+/// Body of `PATCH /api/games/:id` — set a game's details by hand (for games no
+/// metadata provider knows, e.g. your own builds). Every field is optional:
+/// a field left out is kept as it is; an empty string / empty list clears it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateGameRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub genres: Option<Vec<String>>,
+    #[serde(default)]
+    pub developers: Option<Vec<String>>,
+    #[serde(default)]
+    pub publishers: Option<Vec<String>>,
+    /// `0` clears the year.
+    #[serde(default)]
+    pub release_year: Option<i64>,
+}
+
 /// Body of `POST /api/games/:id/enrich` — fetch metadata (text + art) from
 /// online providers. By default, art the user already set (custom-uploaded
 /// or previously enriched) is left alone and only missing fields are filled

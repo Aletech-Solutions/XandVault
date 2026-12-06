@@ -720,3 +720,264 @@ pub async fn fetch_by_id(
         other => anyhow::bail!("unknown metadata provider: {other}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Bulk cover scan (Steam only, no API key)
+// ---------------------------------------------------------------------------
+
+/// A Steam portrait cover found for a game title by [`steam_portrait_cover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamCover {
+    pub appid: String,
+    pub steam_name: String,
+    /// Portrait cover URLs to try in order (600x900, then its 2x version).
+    pub urls: Vec<String>,
+}
+
+/// Words in a Steam store name that mark an add-on rather than the game
+/// itself. A hit carrying one is skipped unless the title asked for it.
+const NON_GAME_WORDS: [&str; 12] = [
+    "soundtrack", "ost", "demo", "benchmark", "dlc", "artbook", "playtest",
+    "season pass", "expansion", "bundle", "upgrade", "wallpaper",
+];
+
+/// Turn a folder-style title into a store search query: drops bracketed
+/// tags (`[FitGirl Repack]`, `(GOG)`), version strings (`v1.0.2`, `1.0.2.1`),
+/// and `_`/`.` separators. Returns an empty string when nothing is left.
+pub fn clean_title_for_search(title: &str) -> String {
+    let no_brackets = regex::Regex::new(r"[\[\(\{][^\]\)\}]*[\]\)\}]")
+        .expect("valid regex")
+        .replace_all(title, " ");
+    let spaced = no_brackets.replace(['_', '.'], " ");
+    let no_versions = regex::Regex::new(r"(?i)\b(v\s?\d+(\s\d+)*|\d+(\s\d+){2,}|build\s\d+)\b")
+        .expect("valid regex")
+        .replace_all(&spaced, " ");
+    let no_tags = regex::Regex::new(r"(?i)\b(repack|fitgirl|dodi|gog|steam ?rip|multi\d*|x64|x86|portable)\b")
+        .expect("valid regex")
+        .replace_all(&no_versions, " ");
+    no_tags.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pick the Steam hit that is this game, strictly: an exact name match, or
+/// one name being the other plus a subtitle ("Grand Theft Auto IV" vs
+/// "Grand Theft Auto IV: The Complete Edition"). Never falls back to the
+/// first hit, since a wrong cover is worse than none. Add-ons are skipped.
+pub fn pick_steam_match<'a>(hits: &'a [SearchResult], title: &str) -> Option<&'a SearchResult> {
+    let q = normalize(title);
+    if q.is_empty() {
+        return None;
+    }
+    let is_addon = |name: &str| {
+        NON_GAME_WORDS
+            .iter()
+            .any(|w| contains_word(name, w) && !contains_word(&q, w))
+    };
+    let candidates: Vec<(&SearchResult, String)> = hits
+        .iter()
+        .map(|h| (h, normalize(&h.title)))
+        .filter(|(_, n)| !n.is_empty() && !is_addon(n))
+        .collect();
+    if let Some((h, _)) = candidates.iter().find(|(_, n)| *n == q) {
+        return Some(h);
+    }
+    candidates
+        .iter()
+        .find(|(h, n)| is_same_game_longer_name(&q, &h.title) || is_same_game_longer_name(n, title))
+        .map(|(h, _)| *h)
+}
+
+/// Words that may follow a game's name without a separator and still name
+/// the same game ("Sleeping Dogs Definitive Edition", "... Game of the Year").
+const EDITION_WORDS: [&str; 18] = [
+    "edition", "complete", "definitive", "remastered", "remaster", "enhanced", "goty",
+    "deluxe", "ultimate", "anniversary", "hd", "directors", "cut", "collection", "game",
+    "of", "the", "year",
+];
+
+/// Whether `long_raw` names the same game as `short_norm` with something
+/// added: a subtitle after a separator ("Grand Theft Auto IV: The Complete
+/// Edition") or only edition words. "Europa Universalis IV" is not "Europa".
+fn is_same_game_longer_name(short_norm: &str, long_raw: &str) -> bool {
+    let long_norm = normalize(long_raw);
+    let Some(rest) = long_norm.strip_prefix(&format!("{short_norm} ")) else {
+        return false;
+    };
+    let base = long_raw
+        .split([':', '\u{2013}', '\u{2014}'])
+        .next()
+        .unwrap_or(long_raw);
+    let base = base.split(" - ").next().unwrap_or(base);
+    normalize(base) == short_norm || rest.split_whitespace().all(|w| EDITION_WORDS.contains(&w))
+}
+
+/// The part of a title before its subtitle or alternate name:
+/// "Warhammer 40,000: Space Marine - Anniversary Edition" gives
+/// "Warhammer 40,000: Space Marine", "RKGK / Rakugaki" gives "RKGK".
+fn base_name(title: &str) -> String {
+    let cut = [" - ", " / ", " \u{2013} ", " \u{2014} "]
+        .iter()
+        .filter_map(|sep| title.find(sep))
+        .min()
+        .unwrap_or(title.len());
+    title[..cut].trim().to_string()
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    format!(" {haystack} ").contains(&format!(" {word} "))
+}
+
+/// Look a game up on the Steam store (keyless) and return its portrait cover
+/// URLs, or `None` when Steam has no confident match. Tries the title as is,
+/// then a cleaned-up version of it.
+pub async fn steam_portrait_cover(title: &str) -> Result<Option<SteamCover>> {
+    let steam = Steam::new();
+    let cleaned = clean_title_for_search(title);
+    // Steam's search finds nothing for some long names ("... - Anniversary
+    // Edition", "RKGK / Rakugaki"), so the base name is searched too. The
+    // hit is always checked against the whole title, never the base alone.
+    let mut queries: Vec<String> = Vec::new();
+    let base = base_name(&cleaned);
+    let before_colon = base.split(':').next().unwrap_or("").trim().to_string();
+    for q in [title.trim().to_string(), cleaned.clone(), base, before_colon] {
+        if !q.is_empty() && !queries.iter().any(|x| normalize(x) == normalize(&q)) {
+            queries.push(q);
+        }
+    }
+    for q in queries {
+        let hits = match steam.search(&q).await {
+            Ok(hits) => hits,
+            // One retry: the store search refuses bursts now and then.
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                steam.search(&q).await?
+            }
+        };
+        let hit = pick_steam_match(&hits, title).or_else(|| pick_steam_match(&hits, &cleaned));
+        if let Some(hit) = hit {
+            let id = hit.external_id.clone();
+            return Ok(Some(SteamCover {
+                urls: vec![
+                    steam_cover_url(&id),
+                    format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900_2x.jpg"),
+                ],
+                steam_name: hit.title.clone(),
+                appid: id,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod cover_scan_tests {
+    use super::*;
+
+    fn hit(id: &str, name: &str) -> SearchResult {
+        SearchResult {
+            external_id: id.into(),
+            title: name.into(),
+            provider: "steam".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exact_match_wins_over_earlier_partial() {
+        let hits = [hit("2", "Hollow Knight: Silksong"), hit("1", "Hollow Knight")];
+        assert_eq!(pick_steam_match(&hits, "Hollow Knight").unwrap().external_id, "1");
+    }
+
+    #[test]
+    fn subtitle_edition_matches() {
+        let hits = [hit("12210", "Grand Theft Auto IV: The Complete Edition")];
+        assert_eq!(pick_steam_match(&hits, "Grand Theft Auto IV").unwrap().external_id, "12210");
+    }
+
+    #[test]
+    fn case_and_punctuation_ignored() {
+        let hits = [hit("1245620", "ELDEN RING")];
+        assert!(pick_steam_match(&hits, "Elden Ring").is_some());
+    }
+
+    #[test]
+    fn soundtrack_and_demo_skipped() {
+        let hits = [hit("9", "Hades II Original Soundtrack"), hit("8", "Hades II Demo")];
+        assert!(pick_steam_match(&hits, "Hades II").is_none());
+    }
+
+    #[test]
+    fn addon_word_allowed_when_title_has_it() {
+        let hits = [hit("3", "Black Myth: Wukong Benchmark Tool")];
+        assert!(pick_steam_match(&hits, "Black Myth Wukong Benchmark Tool").is_some());
+    }
+
+    #[test]
+    fn unrelated_first_hit_is_not_taken() {
+        let hits = [hit("5", "Seven Days to Die")];
+        assert!(pick_steam_match(&hits, "Seven Armies").is_none());
+    }
+
+    #[test]
+    fn extra_words_without_separator_are_another_game() {
+        let hits = [hit("236850", "Europa Universalis IV")];
+        assert!(pick_steam_match(&hits, "Europa").is_none());
+    }
+
+    #[test]
+    fn edition_words_without_separator_match() {
+        let hits = [hit("307690", "Sleeping Dogs Definitive Edition")];
+        assert!(pick_steam_match(&hits, "Sleeping Dogs").is_some());
+    }
+
+    #[test]
+    fn longer_local_title_with_subtitle_matches_shorter_steam_name() {
+        let hits = [hit("1", "Hollow Knight")];
+        assert!(pick_steam_match(&hits, "Hollow Knight - Voidheart Edition").is_some());
+    }
+
+    #[test]
+    fn prefix_must_end_on_a_word() {
+        let hits = [hit("6", "Portalis")];
+        assert!(pick_steam_match(&hits, "Portal").is_none());
+    }
+
+    #[test]
+    fn empty_title_matches_nothing() {
+        assert!(pick_steam_match(&[hit("1", "Anything")], "  ").is_none());
+    }
+
+    #[test]
+    fn base_name_cuts_subtitle_and_alternate_name() {
+        assert_eq!(
+            base_name("Warhammer 40,000: Space Marine - Anniversary Edition"),
+            "Warhammer 40,000: Space Marine"
+        );
+        assert_eq!(base_name("RKGK / Rakugaki"), "RKGK");
+        assert_eq!(base_name("Hades II"), "Hades II");
+    }
+
+    #[test]
+    fn full_title_picked_from_base_name_hits() {
+        let hits = [
+            hit("2183900", "Warhammer 40,000: Space Marine 2"),
+            hit("55150", "Warhammer 40,000: Space Marine - Anniversary Edition"),
+        ];
+        let title = "Warhammer 40,000: Space Marine - Anniversary Edition";
+        assert_eq!(pick_steam_match(&hits, title).unwrap().external_id, "55150");
+    }
+
+    #[test]
+    fn trademark_signs_ignored() {
+        let hits = [hit("1172380", "STAR WARS Jedi: Fallen Order\u{2122}"), hit("447040", "Watch_Dogs\u{ae} 2")];
+        assert_eq!(pick_steam_match(&hits, "STAR WARS Jedi: Fallen Order").unwrap().external_id, "1172380");
+        assert_eq!(pick_steam_match(&hits, "Watch_Dogs 2").unwrap().external_id, "447040");
+    }
+
+    #[test]
+    fn clean_title_strips_tags_and_versions() {
+        assert_eq!(clean_title_for_search("Hollow_Knight [FitGirl Repack] v1.5.78"), "Hollow Knight");
+        assert_eq!(clean_title_for_search("GTA6.Xbox.v1.0.2.1-oficial-build"), "GTA6 Xbox -oficial-build");
+        assert_eq!(clean_title_for_search("Elden Ring (GOG)"), "Elden Ring");
+        assert_eq!(clean_title_for_search("Hades II"), "Hades II");
+    }
+}

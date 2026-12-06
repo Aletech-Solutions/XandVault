@@ -11,11 +11,14 @@ import {
   ImagePlus,
   GalleryHorizontal,
   Pencil,
+  Images,
+  ExternalLink,
 } from "lucide-react";
-import { api, formatBytes, type Game, type Peer } from "../api";
+import { api, formatBytes, googleCoverSearchUrl, type Game, type Peer } from "../api";
 import { Badge, Button, Card, EmptyState, Progress } from "../ui";
 import { MetadataSearchModal } from "../MetadataSearchModal";
 import { EditGameModal } from "../EditGameModal";
+import { CoverScanModal } from "../CoverScanModal";
 
 export default function GamesPage() {
   const [games, setGames] = useState<Game[]>([]);
@@ -26,6 +29,7 @@ export default function GamesPage() {
   const [error, setError] = useState<string | null>(null);
   const [metaGame, setMetaGame] = useState<Game | null>(null);
   const [editGame, setEditGame] = useState<Game | null>(null);
+  const [coverScanOpen, setCoverScanOpen] = useState(false);
 
   async function load() {
     try {
@@ -78,10 +82,20 @@ export default function GamesPage() {
         title="Games"
         subtitle={`${games.length} in catalog`}
         actions={
-          <Button onClick={doScan} disabled={scanning}>
-            <RefreshCw size={16} className={scanning ? "animate-spin" : ""} />
-            {scanning ? "Scanning…" : "Scan folders"}
-          </Button>
+          <div className="flex gap-2">
+            <Button
+              onClick={() => setCoverScanOpen(true)}
+              disabled={games.length === 0}
+              title="Find covers for all games: Steam first, Google Images for the rest"
+            >
+              <Images size={16} />
+              Scan covers
+            </Button>
+            <Button onClick={doScan} disabled={scanning}>
+              <RefreshCw size={16} className={scanning ? "animate-spin" : ""} />
+              {scanning ? "Scanning…" : "Scan folders"}
+            </Button>
+          </div>
         }
       />
 
@@ -134,6 +148,10 @@ export default function GamesPage() {
         />
       )}
 
+      {coverScanOpen && (
+        <CoverScanModal onClose={() => setCoverScanOpen(false)} onChanged={load} />
+      )}
+
       {editGame && (
         <EditGameModal
           game={editGame}
@@ -184,8 +202,17 @@ function GameCard({
             className="h-full w-full object-cover"
           />
         ) : (
-          <div className="flex h-full w-full items-center justify-center text-vault-border">
+          <div className="flex h-full w-full flex-col items-center justify-center gap-3 text-vault-border">
             <HardDrive size={40} />
+            <a
+              href={googleCoverSearchUrl(game.title)}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-md bg-vault-panel px-2 py-1 text-xs text-vault-muted hover:text-vault-text"
+              title="Search Google Images for a cover, then add it with the cover upload button"
+            >
+              <ExternalLink size={12} /> Google Images
+            </a>
           </div>
         )}
         <div className="absolute left-2 top-2">

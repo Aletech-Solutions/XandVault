@@ -96,6 +96,29 @@ export interface DiskUsageInfo {
 
 const TOKEN_KEY = "xandvault_token";
 
+export interface CoverScanGame {
+  id: string;
+  title: string;
+}
+
+export interface CoverScanStatus {
+  running: boolean;
+  replace_existing: boolean;
+  started_at: string | null;
+  finished_at: string | null;
+  total: number;
+  done: number;
+  current: string | null;
+  found: CoverScanGame[];
+  missing: CoverScanGame[];
+  failed: (CoverScanGame & { error: string })[];
+}
+
+/** Google Images search for a game's cover, opened in the user's browser. */
+export function googleCoverSearchUrl(title: string): string {
+  return `https://www.google.com/search?udm=2&q=${encodeURIComponent(`${title} game cover art`)}`;
+}
+
 export function getToken(): string {
   return localStorage.getItem(TOKEN_KEY) ?? "";
 }
@@ -196,6 +219,10 @@ export const api = {
   archiveGame: (id: string, peer_id: string, delete_after = true) =>
     req<Transfer>("POST", `/games/${id}/archive`, { peer_id, delete_after }),
   restoreGame: (id: string) => req<Transfer>("POST", `/games/${id}/restore`),
+
+  coverScanStatus: () => req<CoverScanStatus>("GET", "/covers/scan"),
+  startCoverScan: (replace_existing = false) =>
+    req<CoverScanStatus>("POST", "/covers/scan", { replace_existing }),
 
   transfers: () => req<Transfer[]>("GET", "/transfers"),
   cancelTransfer: (id: string) =>

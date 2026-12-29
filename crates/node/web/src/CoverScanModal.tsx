@@ -43,6 +43,8 @@ export function CoverScanModal({
       try {
         const s = await api.coverScanStatus();
         if (!alive) return;
+        // A metadata scan of the installers shares this status: not ours.
+        if (s.details) return;
         setStatus(s);
         if (s.done !== lastDone.current) {
           if (lastDone.current >= 0) onChangedRef.current();

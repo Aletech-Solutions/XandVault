@@ -826,11 +826,9 @@ fn contains_word(haystack: &str, word: &str) -> bool {
     format!(" {haystack} ").contains(&format!(" {word} "))
 }
 
-/// Look a game up on the Steam store (keyless) and return its portrait cover
-/// URLs, or `None` when Steam has no confident match. Tries the title as is,
-/// then a cleaned-up version of it.
-pub async fn steam_portrait_cover(title: &str) -> Result<Option<SteamCover>> {
-    let steam = Steam::new();
+/// Find the Steam store entry that is this game, or `None` when Steam has no
+/// confident match. Tries the title as is, then a cleaned-up version of it.
+async fn steam_match(steam: &Steam, title: &str) -> Result<Option<SearchResult>> {
     let cleaned = clean_title_for_search(title);
     // Steam's search finds nothing for some long names ("... - Anniversary
     // Edition", "RKGK / Rakugaki"), so the base name is searched too. The
@@ -854,18 +852,102 @@ pub async fn steam_portrait_cover(title: &str) -> Result<Option<SteamCover>> {
         };
         let hit = pick_steam_match(&hits, title).or_else(|| pick_steam_match(&hits, &cleaned));
         if let Some(hit) = hit {
-            let id = hit.external_id.clone();
-            return Ok(Some(SteamCover {
-                urls: vec![
-                    steam_cover_url(&id),
-                    format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900_2x.jpg"),
-                ],
-                steam_name: hit.title.clone(),
-                appid: id,
-            }));
+            return Ok(Some(hit.clone()));
         }
     }
     Ok(None)
+}
+
+/// Portrait cover URLs for a Steam app, in order: 600x900, then its 2x version.
+fn steam_portrait_urls(id: &str) -> Vec<String> {
+    vec![
+        steam_cover_url(id),
+        format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900_2x.jpg"),
+    ]
+}
+
+/// Look a game up on the Steam store (keyless) and return its portrait cover
+/// URLs, or `None` when Steam has no confident match.
+pub async fn steam_portrait_cover(title: &str) -> Result<Option<SteamCover>> {
+    let hit = steam_match(&Steam::new(), title).await?;
+    Ok(hit.map(|hit| SteamCover {
+        urls: steam_portrait_urls(&hit.external_id),
+        steam_name: hit.title,
+        appid: hit.external_id,
+    }))
+}
+
+/// Whether a normalized title names a remaster rather than the original game.
+fn is_remaster(name: &str) -> bool {
+    ["remaster", "remastered"].iter().any(|w| contains_word(name, w))
+}
+
+/// Text plus art candidates for a game, found by [`find_details`].
+#[derive(Debug, Clone, Default)]
+pub struct GameDetails {
+    /// Description, genres, developers, publishers and year. Its own image
+    /// URLs are empty: use `covers` and `heroes`, which are ordered fallbacks.
+    pub meta: EnrichedMetadata,
+    pub covers: Vec<String>,
+    pub heroes: Vec<String>,
+}
+
+/// Look a game up by title for an unattended scan. Unlike [`enrich`], which
+/// takes the first hit when nothing matches, this only accepts confident
+/// matches: Steam for text and art, SteamGridDB (exact name) for art Steam
+/// lacks. `None` when neither knows the game.
+pub async fn find_details(title: &str, sgdb_key: Option<&str>) -> Result<Option<GameDetails>> {
+    let steam = Steam::new();
+    let mut out = GameDetails::default();
+    let mut found = false;
+    let mut landscape: Vec<String> = Vec::new();
+    let own_name = normalize(&clean_title_for_search(title));
+    // True when Steam's entry is the original of a remaster it doesn't sell.
+    let mut other_release = false;
+    let mut steam_name = String::new();
+
+    if let Some(hit) = steam_match(&steam, title).await? {
+        found = true;
+        steam_name = normalize(&hit.title);
+        other_release = is_remaster(&own_name) && !is_remaster(&steam_name);
+        let mut meta = steam.fetch(&hit.external_id).await?;
+        out.covers = steam_portrait_urls(&hit.external_id);
+        out.heroes = meta.hero_url.take().into_iter().collect();
+        meta.cover_url = None;
+        if other_release {
+            meta.release_year = None;
+        }
+        out.meta = meta;
+        landscape = vec![
+            steam_capsule_url(&hit.external_id),
+            steam_header_url(&hit.external_id),
+        ];
+    }
+
+    if let Some(key) = sgdb_key.filter(|k| !k.trim().is_empty()) {
+        let sgdb = SteamGridDb::new(key.to_string());
+        // Art is a bonus here: a SteamGridDB failure must not lose Steam's text.
+        let hits = sgdb
+            .search(&clean_title_for_search(title))
+            .await
+            .unwrap_or_default();
+        let named = |name: &str| hits.iter().find(|h| normalize(&h.title) == name);
+        if let Some(hit) = named(&own_name).or_else(|| named(&steam_name)) {
+            found = true;
+            let images = sgdb.images(&hit.external_id).await;
+            if other_release {
+                out.covers.splice(0..0, images.cover);
+                out.heroes.splice(0..0, images.hero);
+            } else {
+                out.covers.extend(images.cover);
+                out.heroes.extend(images.hero);
+            }
+        }
+    }
+
+    // A landscape picture is better than no cover, but only as a last resort.
+    out.covers.extend(landscape);
+    Ok(found.then_some(out))
 }
 
 #[cfg(test)]
@@ -891,6 +973,12 @@ mod cover_scan_tests {
     fn subtitle_edition_matches() {
         let hits = [hit("12210", "Grand Theft Auto IV: The Complete Edition")];
         assert_eq!(pick_steam_match(&hits, "Grand Theft Auto IV").unwrap().external_id, "12210");
+    }
+
+    #[test]
+    fn remaster_is_told_apart_from_the_original() {
+        assert!(is_remaster(&normalize("Alan Wake - Remastered")));
+        assert!(!is_remaster(&normalize("Alan Wake")));
     }
 
     #[test]

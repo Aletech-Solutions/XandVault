@@ -7,6 +7,10 @@
 //! the dashboard offers a Google Images search for those, run in the
 //! user's own browser. The scan runs in the background and reports progress
 //! through `GET /api/covers/scan`.
+//!
+//! With `details: true` the scan also fills in the description, genres,
+//! developers, publishers, year and hero (see
+//! [`xandvault_core::metadata::find_details`]). The Installers page uses it.
 
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -17,7 +21,8 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use xandvault_core::db;
-use xandvault_core::domain::Game;
+use xandvault_core::domain::{Game, GameKind};
+use xandvault_core::metadata::EnrichedMetadata;
 
 use super::error::{ApiError, ApiResult};
 use super::games::download_and_store_image;
@@ -34,6 +39,12 @@ pub struct CoverScanRequest {
     /// Steam has one). Off by default so picked covers are never touched.
     #[serde(default)]
     pub replace_existing: bool,
+    /// Only look at entries of this kind. Left out: every entry.
+    #[serde(default)]
+    pub kind: Option<GameKind>,
+    /// Also fill in text and hero art, not just the cover.
+    #[serde(default)]
+    pub details: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +64,8 @@ pub struct FailedGame {
 pub struct CoverScanStatus {
     pub running: bool,
     pub replace_existing: bool,
+    pub kind: Option<GameKind>,
+    pub details: bool,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     /// Games this scan looks at.
@@ -78,17 +91,40 @@ fn with_status<R>(f: impl FnOnce(&mut CoverScanStatus) -> R) -> R {
     f(&mut guard)
 }
 
+fn is_blank(value: &Option<String>) -> bool {
+    value.as_deref().map_or(true, |v| v.trim().is_empty())
+}
+
 /// Which games a scan looks at.
-pub(crate) fn games_to_scan(games: Vec<Game>, replace_existing: bool) -> Vec<Game> {
+pub(crate) fn games_to_scan(games: Vec<Game>, req: &CoverScanRequest) -> Vec<Game> {
     games
         .into_iter()
+        .filter(|g| req.kind.map_or(true, |k| g.kind == k))
         .filter(|g| {
-            replace_existing
-                || g.cover_image_path
-                    .as_deref()
-                    .map_or(true, |p| p.trim().is_empty())
+            req.replace_existing
+                || is_blank(&g.cover_image_path)
+                || (req.details && is_blank(&g.description))
         })
         .collect()
+}
+
+/// Copy scanned text into `game`: only into empty fields, unless `replace`.
+fn fill_text(game: &mut Game, meta: EnrichedMetadata, replace: bool) {
+    if meta.description.is_some() && (replace || is_blank(&game.description)) {
+        game.description = meta.description;
+    }
+    for (field, found) in [
+        (&mut game.genres, meta.genres),
+        (&mut game.developers, meta.developers),
+        (&mut game.publishers, meta.publishers),
+    ] {
+        if !found.is_empty() && (replace || field.is_empty()) {
+            *field = found;
+        }
+    }
+    if meta.release_year.is_some() && (replace || game.release_year.is_none()) {
+        game.release_year = meta.release_year;
+    }
 }
 
 pub async fn status() -> Json<CoverScanStatus> {
@@ -100,7 +136,7 @@ pub async fn start(
     body: Option<Json<CoverScanRequest>>,
 ) -> ApiResult<(StatusCode, Json<CoverScanStatus>)> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let games = games_to_scan(db::list_games(state.pool()).await?, req.replace_existing);
+    let games = games_to_scan(db::list_games(state.pool()).await?, &req);
 
     let started = with_status(|s| {
         if s.running {
@@ -109,6 +145,8 @@ pub async fn start(
         *s = CoverScanStatus {
             running: true,
             replace_existing: req.replace_existing,
+            kind: req.kind,
+            details: req.details,
             started_at: Some(Utc::now()),
             total: games.len(),
             ..Default::default()
@@ -117,18 +155,24 @@ pub async fn start(
     })
     .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "a cover scan is already running"))?;
 
-    tokio::spawn(run_scan(state, games));
+    tokio::spawn(run_scan(state, games, req));
     Ok((StatusCode::ACCEPTED, Json(started)))
 }
 
-async fn run_scan(state: AppState, games: Vec<Game>) {
-    let image_dir = state.config_snapshot().await.image_dir();
+async fn run_scan(state: AppState, games: Vec<Game>, req: CoverScanRequest) {
+    let cfg = state.config_snapshot().await;
+    let image_dir = cfg.image_dir();
     for (i, game) in games.iter().enumerate() {
         if i > 0 {
             tokio::time::sleep(PAUSE_BETWEEN_GAMES).await;
         }
         with_status(|s| s.current = Some(game.title.clone()));
-        let outcome = scan_one(&state, &image_dir, game).await;
+        let outcome = if req.details {
+            let key = cfg.sgdb_api_key.as_deref();
+            scan_details(&state, &image_dir, game, key, req.replace_existing).await
+        } else {
+            scan_one(&state, &image_dir, game).await
+        };
         let game_ref = GameRef {
             id: game.id.clone(),
             title: game.title.clone(),
@@ -171,29 +215,95 @@ async fn scan_one(
         return Ok(false);
     };
 
-    for url in &cover.urls {
+    let Some(path) = store_first(state, image_dir, &game.id, "cover", &cover.urls).await else {
+        return Ok(false);
+    };
+    let mut current = reload(state, &game.id).await?;
+    current.cover_image_path = Some(path);
+    save(state, current).await?;
+    Ok(true)
+}
+
+/// Longest wait for one full lookup (several requests to two providers).
+const DETAILS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Like [`scan_one`], but fills in text and hero art as well. `Ok(false)`
+/// when no provider knows the game.
+async fn scan_details(
+    state: &AppState,
+    image_dir: &std::path::Path,
+    game: &Game,
+    sgdb_key: Option<&str>,
+    replace: bool,
+) -> Result<bool, String> {
+    let details = tokio::time::timeout(
+        DETAILS_TIMEOUT,
+        xandvault_core::metadata::find_details(&game.title, sgdb_key),
+    )
+    .await
+    .map_err(|_| "metadata lookup timed out".to_string())?
+    .map_err(|e| format!("metadata lookup failed: {e}"))?;
+    let Some(details) = details else {
+        return Ok(false);
+    };
+
+    let mut cover = None;
+    if replace || is_blank(&game.cover_image_path) {
+        cover = store_first(state, image_dir, &game.id, "cover", &details.covers).await;
+    }
+    let mut hero = None;
+    if replace || is_blank(&game.hero_image_path) {
+        hero = store_first(state, image_dir, &game.id, "hero", &details.heroes).await;
+    }
+
+    let mut current = reload(state, &game.id).await?;
+    fill_text(&mut current, details.meta, replace);
+    if cover.is_some() {
+        current.cover_image_path = cover;
+    }
+    if hero.is_some() {
+        current.hero_image_path = hero;
+    }
+    save(state, current).await?;
+    Ok(true)
+}
+
+/// Download the first of `urls` that works; returns the served image path.
+async fn store_first(
+    state: &AppState,
+    image_dir: &std::path::Path,
+    game_id: &str,
+    kind: &str,
+    urls: &[String],
+) -> Option<String> {
+    for url in urls {
         let stored = tokio::time::timeout(
             STEP_TIMEOUT,
-            download_and_store_image(state.http(), image_dir, &game.id, "cover", url),
+            download_and_store_image(state.http(), image_dir, game_id, kind, url),
         )
         .await
         .ok()
         .flatten();
-        if let Some(path) = stored {
-            // Re-read: the game may have been edited while the scan ran.
-            let mut current = db::get_game(state.pool(), &game.id)
-                .await
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "game was removed during the scan".to_string())?;
-            current.cover_image_path = Some(path);
-            current.updated_at = Utc::now();
-            db::upsert_game(state.pool(), &current)
-                .await
-                .map_err(|e| e.to_string())?;
-            return Ok(true);
+        if stored.is_some() {
+            return stored;
         }
     }
-    Ok(false)
+    None
+}
+
+/// Read the game again: it may have been edited while the scan ran.
+async fn reload(state: &AppState, id: &str) -> Result<Game, String> {
+    db::get_game(state.pool(), id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "game was removed during the scan".to_string())
+}
+
+async fn save(state: &AppState, mut game: Game) -> Result<(), String> {
+    game.updated_at = Utc::now();
+    db::upsert_game(state.pool(), &game)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -220,12 +330,52 @@ mod tests {
     #[test]
     fn default_scan_takes_only_games_without_a_cover() {
         let games = vec![game("a", None), game("b", Some("/api/games/b/image/cover")), game("c", Some(" "))];
-        assert_eq!(ids(games_to_scan(games, false)), ["a", "c"]);
+        assert_eq!(ids(games_to_scan(games, &CoverScanRequest::default())), ["a", "c"]);
     }
 
     #[test]
     fn replace_existing_takes_every_game() {
         let games = vec![game("a", None), game("b", Some("/api/games/b/image/cover"))];
-        assert_eq!(ids(games_to_scan(games, true)), ["a", "b"]);
+        let replace = CoverScanRequest { replace_existing: true, ..Default::default() };
+        assert_eq!(ids(games_to_scan(games, &replace)), ["a", "b"]);
+    }
+
+    #[test]
+    fn details_scan_of_installers_takes_those_missing_a_cover_or_text() {
+        let installer = |id: &str, cover: Option<&str>, text: Option<&str>| {
+            let mut g = game(id, cover);
+            g.kind = GameKind::Installer;
+            g.description = text.map(String::from);
+            g
+        };
+        let games = vec![
+            game("installed", None),
+            installer("bare", None, None),
+            installer("no-text", Some("/x"), None),
+            installer("complete", Some("/x"), Some("text")),
+        ];
+        let req = CoverScanRequest {
+            kind: Some(GameKind::Installer),
+            details: true,
+            ..Default::default()
+        };
+        assert_eq!(ids(games_to_scan(games, &req)), ["bare", "no-text"]);
+    }
+
+    #[test]
+    fn scanned_text_never_overwrites_hand_edits_unless_asked() {
+        let meta = EnrichedMetadata {
+            description: Some("from Steam".into()),
+            genres: vec!["Action".into()],
+            release_year: Some(2014),
+            ..Default::default()
+        };
+        let mut g = game("a", None);
+        g.description = Some("mine".into());
+        fill_text(&mut g, meta.clone(), false);
+        assert_eq!(g.description.as_deref(), Some("mine"));
+        assert_eq!((g.genres.clone(), g.release_year), (vec!["Action".to_string()], Some(2014)));
+        fill_text(&mut g, meta, true);
+        assert_eq!(g.description.as_deref(), Some("from Steam"));
     }
 }

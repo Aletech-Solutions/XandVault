@@ -1,6 +1,6 @@
 //! `/api/games` handlers.
 
-use axum::extract::{Multipart, Path, State};
+use axum::extract::{Multipart, Path, Query, State};
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -19,21 +19,57 @@ use crate::transfer_engine;
 pub(crate) const IMAGE_KINDS: [&str; 2] = ["cover", "hero"];
 const ALLOWED_IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "bmp"];
 
-pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Vec<Game>>> {
+/// `?kind=` of `GET /api/games`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KindFilter {
+    /// Playable games only. The default, because XandStation and older peers
+    /// don't know installers and would offer them as ready-to-play games.
+    #[default]
+    Installed,
+    Installer,
+    All,
+}
+
+impl KindFilter {
+    pub(crate) fn matches(self, kind: GameKind) -> bool {
+        match self {
+            KindFilter::Installed => kind == GameKind::Installed,
+            KindFilter::Installer => kind == GameKind::Installer,
+            KindFilter::All => true,
+        }
+    }
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ListQuery {
+    #[serde(default)]
+    pub kind: KindFilter,
+}
+
+pub async fn list(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<Vec<Game>>> {
     let games = db::list_games(state.pool())
         .await?
         .into_iter()
         .filter(|g| !xandvault_core::scanner::is_staging_path(&g.folder_path))
+        .filter(|g| query.kind.matches(g.kind))
         .collect();
     Ok(Json(games))
 }
 
 /// Aggregated marketplace view: this node's local catalog plus every
-/// reachable peer's catalog, tagged with peer identity.
+/// reachable peer's catalog, tagged with peer identity. Playable games only:
+/// see [`KindFilter::Installed`].
 pub async fn catalog(State(state): State<AppState>) -> ApiResult<Json<Vec<CatalogEntry>>> {
     let entries = transfer_engine::build_network_catalog(&state)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .into_iter()
+        .filter(|e| e.game.kind == GameKind::Installed)
+        .collect();
     Ok(Json(entries))
 }
 
@@ -366,34 +402,7 @@ pub async fn install(
         )));
     }
 
-    let target = if path.is_file() {
-        path
-    } else {
-        xandvault_core::scanner::find_installer_executable(&path).ok_or_else(|| {
-            ApiError::bad_request(
-                "no setup executable (.exe/.msi) found inside this installer folder",
-            )
-        })?
-    };
-
-    let ext = target
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if matches!(ext.as_str(), "iso" | "zip" | "rar" | "7z") {
-        return Err(ApiError::bad_request(format!(
-            "'{}' is an archive/disc image — extract or mount it on the vault PC first, \
-             then run its setup",
-            target.file_name().and_then(|n| n.to_str()).unwrap_or("installer")
-        )));
-    }
-    if !matches!(ext.as_str(), "exe" | "msi" | "bat" | "cmd") {
-        return Err(ApiError::bad_request(format!(
-            "'{}' is not a launchable installer",
-            target.display()
-        )));
-    }
+    let target = installer_target(&path).map_err(ApiError::bad_request)?;
 
     let workdir = target
         .parent()
@@ -409,6 +418,79 @@ pub async fn install(
         .to_string();
     tracing::info!("launched installer '{}' for game {}", launched, game.id);
     Ok(Json(serde_json::json!({ "ok": true, "launched": launched })))
+}
+
+/// The program that installs the entry at `path`, or why there is none.
+fn installer_target(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let target = if path.is_file() {
+        path.to_path_buf()
+    } else {
+        xandvault_core::scanner::find_installer_executable(path).ok_or_else(|| {
+            "no setup executable (.exe/.msi) found inside this installer folder".to_string()
+        })?
+    };
+    let name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("installer")
+        .to_string();
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "exe" | "msi" | "bat" | "cmd" => Ok(target),
+        "iso" | "zip" | "rar" | "7z" => Err(format!(
+            "'{name}' is an archive/disc image: extract or mount it on the vault PC first, \
+             then run its setup"
+        )),
+        _ => Err(format!("'{name}' is not a launchable installer")),
+    }
+}
+
+/// Whether one installer entry can be started, for the dashboard's button.
+#[derive(Debug, serde::Serialize)]
+pub struct InstallerState {
+    pub id: String,
+    /// File name of the setup program, when there is one.
+    pub setup: Option<String>,
+    /// Why it can't be started, when it can't.
+    pub problem: Option<String>,
+}
+
+/// `GET /api/installers/state`: check every local installer on disk.
+pub async fn installers_state(
+    State(state): State<AppState>,
+) -> ApiResult<Json<Vec<InstallerState>>> {
+    let games = db::list_games(state.pool()).await?;
+    let states = tokio::task::spawn_blocking(move || {
+        games
+            .into_iter()
+            .filter(|g| g.kind == GameKind::Installer)
+            .map(|g| {
+                let path = std::path::PathBuf::from(&g.folder_path);
+                let result = if g.location != GameLocation::Local {
+                    Err("the files are on another node: restore them first".to_string())
+                } else if !path.exists() {
+                    Err(format!("the files are gone: {}", g.folder_path))
+                } else {
+                    installer_target(&path)
+                };
+                let (setup, problem) = match result {
+                    Ok(t) => (
+                        t.file_name().map(|n| n.to_string_lossy().to_string()),
+                        None,
+                    ),
+                    Err(e) => (None, Some(e)),
+                };
+                InstallerState { id: g.id, setup, problem }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("installer check panicked: {e}")))?;
+    Ok(Json(states))
 }
 
 /// Spawn `target` detached from the node process, on the node's desktop.
@@ -688,5 +770,34 @@ fn guess_content_type(path: &std::path::Path) -> &'static str {
         "gif" => "image/gif",
         "bmp" => "image/bmp",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clients_that_ask_for_no_kind_never_see_installers() {
+        let query: ListQuery = serde_json::from_str("{}").unwrap();
+        assert!(query.kind.matches(GameKind::Installed));
+        assert!(!query.kind.matches(GameKind::Installer));
+        let query: ListQuery = serde_json::from_str(r#"{"kind":"installer"}"#).unwrap();
+        assert!(!query.kind.matches(GameKind::Installed));
+        assert!(query.kind.matches(GameKind::Installer));
+    }
+
+    #[test]
+    fn archives_are_not_startable_but_setups_are() {
+        let dir = std::env::temp_dir().join(format!("xv-target-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["Outlast-SteamRIP.com.rar", "setup.exe"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let problem = installer_target(&dir.join("Outlast-SteamRIP.com.rar")).unwrap_err();
+        assert!(problem.contains("extract or mount"), "{problem}");
+        assert_eq!(installer_target(&dir.join("setup.exe")), Ok(dir.join("setup.exe")));
+        assert_eq!(installer_target(&dir), Ok(dir.join("setup.exe")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

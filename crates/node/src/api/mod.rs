@@ -60,6 +60,7 @@ pub fn router(state: AppState, web_dir: std::path::PathBuf) -> Router {
         .route("/games/{id}/install", post(games::install))
         .route("/games/{id}/serve", post(games::serve))
         .route("/games/{id}/files", delete(games::delete_files))
+        .route("/installers/state", get(games::installers_state))
         // Covers: one background scan over every game (Steam, keyless)
         .route("/covers/scan", get(covers::status).post(covers::start))
         // Metadata: search providers for candidates to apply to a game

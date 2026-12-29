@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { FolderOpen, Plus, Trash2, RefreshCw } from "lucide-react";
-import { api, type WatchedFolder } from "../api";
+import { api, type FolderKind, type WatchedFolder } from "../api";
 import { Badge, Button, Card, EmptyState, Input } from "../ui";
 import { Header } from "./GamesPage";
 
@@ -9,6 +9,7 @@ export default function FoldersPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [path, setPath] = useState("");
+  const [kind, setKind] = useState<FolderKind>("games");
   const [scanning, setScanning] = useState(false);
 
   async function load() {
@@ -29,7 +30,7 @@ export default function FoldersPage() {
     if (!path.trim()) return;
     setError(null);
     try {
-      await api.addFolder(path.trim());
+      await api.addFolder(path.trim(), kind);
       setPath("");
       await load();
     } catch (e) {
@@ -63,7 +64,7 @@ export default function FoldersPage() {
     <div>
       <Header
         title="Watched Folders"
-        subtitle="Directories scanned for game folders"
+        subtitle="Directories scanned for games and installers"
         actions={
           <Button onClick={scan} disabled={scanning || folders.length === 0}>
             <RefreshCw size={16} className={scanning ? "animate-spin" : ""} />
@@ -85,6 +86,15 @@ export default function FoldersPage() {
           onKeyDown={(e) => e.key === "Enter" && add()}
           placeholder="D:\\Games or /mnt/games"
         />
+        <select
+          aria-label="What the folder holds"
+          value={kind}
+          onChange={(e) => setKind(e.target.value as FolderKind)}
+          className="rounded-lg border border-vault-border bg-vault-panel2 px-3 py-2 text-sm text-vault-text outline-none focus:border-vault-accent"
+        >
+          <option value="games">Installed games</option>
+          <option value="installers">Installers</option>
+        </select>
         <Button variant="primary" onClick={add} disabled={!path.trim()}>
           <Plus size={16} /> Add
         </Button>
@@ -108,6 +118,9 @@ export default function FoldersPage() {
               <div className="flex items-center gap-3">
                 <FolderOpen size={18} className="text-vault-accent" />
                 <span className="text-sm">{f.path}</span>
+                <Badge tone="blue">
+                  {f.kind === "installers" ? "Installers" : "Games"}
+                </Badge>
                 {f.enabled ? (
                   <Badge tone="green">Enabled</Badge>
                 ) : (

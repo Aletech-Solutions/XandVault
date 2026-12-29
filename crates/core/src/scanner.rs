@@ -159,7 +159,7 @@ pub fn scan_installers_folder(root: &Path) -> Vec<ScannedGame> {
 pub fn find_installer_executable(root: &Path) -> Option<PathBuf> {
     const SKIP_HINTS: &[&str] = &[
         "unins", "vcredist", "vc_redist", "dxsetup", "directx", "dotnet", "oalinst",
-        "redist", "ue4prereq", "ue5prereq", "eossetup",
+        "redist", "ue4prereq", "ue5prereq", "eossetup", "quicksfv",
     ];
     let mut best: Option<(i64, u64, PathBuf)> = None;
     for entry in WalkDir::new(root)
@@ -338,6 +338,22 @@ pub fn scan_folders(roots: &[PathBuf], require_executable: bool) -> Vec<ScannedG
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn installer_executable_is_the_setup_never_the_checksum_tool() {
+        let root = std::env::temp_dir().join(format!("xv-setup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("MD5")).unwrap();
+        fs::write(root.join("MD5").join("QuickSFV.EXE"), vec![0u8; 500]).unwrap();
+        fs::write(root.join("fg-01.bin"), b"x").unwrap();
+        assert_eq!(find_installer_executable(&root), None);
+
+        fs::write(root.join("setup-multi16.exe"), b"MZ").unwrap();
+        assert_eq!(
+            find_installer_executable(&root),
+            Some(root.join("setup-multi16.exe"))
+        );
+        fs::remove_dir_all(&root).ok();
+    }
 
     #[test]
     fn detects_game_folders_and_titles() {

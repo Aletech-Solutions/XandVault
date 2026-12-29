@@ -6,6 +6,9 @@ export type GameLocation =
   | "transferring_out"
   | "transferring_in";
 
+/** A ready-to-play folder, or a setup/repack/archive still to be installed. */
+export type GameKind = "installed" | "installer";
+
 export interface Game {
   id: string;
   title: string;
@@ -22,6 +25,8 @@ export interface Game {
   developers: string[];
   publishers: string[];
   release_year: number | null;
+  /** Missing from nodes older than the installers feature. */
+  kind?: GameKind;
   added_at: string;
   updated_at: string;
 }
@@ -58,10 +63,20 @@ export interface Peer {
   last_seen_at: string | null;
 }
 
+export type FolderKind = "games" | "installers";
+
 export interface WatchedFolder {
   id: string;
   path: string;
   enabled: boolean;
+  kind: FolderKind;
+}
+
+/** Whether an installer can be started on the vault PC, and why not. */
+export interface InstallerState {
+  id: string;
+  setup: string | null;
+  problem: string | null;
 }
 
 export interface Settings {
@@ -104,6 +119,9 @@ export interface CoverScanGame {
 export interface CoverScanStatus {
   running: boolean;
   replace_existing: boolean;
+  kind: GameKind | null;
+  /** True for a scan that also fills in text (the Installers page). */
+  details: boolean;
   started_at: string | null;
   finished_at: string | null;
   total: number;
@@ -186,6 +204,11 @@ export const api = {
   health: () => fetch("/api/health").then((r) => r.ok),
 
   games: () => req<Game[]>("GET", "/games"),
+  installers: () => req<Game[]>("GET", "/games?kind=installer"),
+  installerStates: () => req<InstallerState[]>("GET", "/installers/state"),
+  /** Starts the setup program on the vault PC's own screen. */
+  installGame: (id: string) =>
+    req<{ ok: boolean; launched: string }>("POST", `/games/${id}/install`),
   game: (id: string) => req<Game>("GET", `/games/${id}`),
   deleteGame: (id: string) => req<void>("DELETE", `/games/${id}`),
   enrichGame: (id: string, force = false) =>
@@ -222,7 +245,15 @@ export const api = {
 
   coverScanStatus: () => req<CoverScanStatus>("GET", "/covers/scan"),
   startCoverScan: (replace_existing = false) =>
-    req<CoverScanStatus>("POST", "/covers/scan", { replace_existing }),
+    req<CoverScanStatus>("POST", "/covers/scan", {
+      replace_existing,
+      kind: "installed",
+    }),
+  startInstallerMetadataScan: () =>
+    req<CoverScanStatus>("POST", "/covers/scan", {
+      kind: "installer",
+      details: true,
+    }),
 
   transfers: () => req<Transfer[]>("GET", "/transfers"),
   cancelTransfer: (id: string) =>
@@ -237,8 +268,8 @@ export const api = {
   deletePeer: (id: string) => req<void>("DELETE", `/peers/${id}`),
 
   folders: () => req<WatchedFolder[]>("GET", "/folders"),
-  addFolder: (path: string) =>
-    req<WatchedFolder>("POST", "/folders", { path, enabled: true }),
+  addFolder: (path: string, kind: FolderKind = "games") =>
+    req<WatchedFolder>("POST", "/folders", { path, enabled: true, kind }),
   deleteFolder: (id: string) => req<void>("DELETE", `/folders/${id}`),
   scan: () => req<{ added: number }>("POST", "/scan"),
 

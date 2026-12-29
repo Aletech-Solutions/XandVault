@@ -392,7 +392,7 @@ export function Header({
   actions?: React.ReactNode;
 }) {
   return (
-    <div className="mb-5 flex items-end justify-between">
+    <div className="mb-5 flex flex-wrap items-end justify-between gap-3">
       <div>
         <h1 className="text-2xl font-semibold">{title}</h1>
         {subtitle && (

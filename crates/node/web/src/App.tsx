@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   HardDrive,
+  Package,
   ArrowLeftRight,
   Users,
   FolderOpen,
@@ -11,15 +12,17 @@ import {
 import { getToken, setToken, api } from "./api";
 import { Button, Card, Input } from "./ui";
 import GamesPage from "./pages/GamesPage";
+import InstallersPage from "./pages/InstallersPage";
 import TransfersPage from "./pages/TransfersPage";
 import PeersPage from "./pages/PeersPage";
 import FoldersPage from "./pages/FoldersPage";
 import SettingsPage from "./pages/SettingsPage";
 
-type Page = "games" | "transfers" | "peers" | "folders" | "settings";
+type Page = "games" | "installers" | "transfers" | "peers" | "folders" | "settings";
 
 const NAV: { id: Page; label: string; icon: React.ReactNode }[] = [
   { id: "games", label: "Games", icon: <HardDrive size={18} /> },
+  { id: "installers", label: "Installers", icon: <Package size={18} /> },
   { id: "transfers", label: "Transfers", icon: <ArrowLeftRight size={18} /> },
   { id: "peers", label: "Peers", icon: <Users size={18} /> },
   { id: "folders", label: "Folders", icon: <FolderOpen size={18} /> },
@@ -44,35 +47,38 @@ export default function App() {
 
   return (
     <div className="flex h-full">
-      <aside className="flex w-60 shrink-0 flex-col border-r border-vault-border bg-vault-panel">
-        <div className="flex items-center gap-2 px-5 py-5">
+      <aside className="flex w-14 shrink-0 md:w-60 flex-col border-r border-vault-border bg-vault-panel">
+        <div className="flex items-center justify-center gap-2 py-5 md:justify-start md:px-5">
           <Shield className="text-vault-accent" size={22} />
-          <span className="text-lg font-semibold">XandVault</span>
+          <span className="hidden text-lg font-semibold md:inline">XandVault</span>
         </div>
-        <nav className="flex flex-col gap-1 px-3">
+        <nav className="flex flex-col gap-1 px-1.5 md:px-3">
           {NAV.map((n) => (
             <button
               key={n.id}
               onClick={() => setPage(n.id)}
-              className={`flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
+              aria-label={n.label}
+              title={n.label}
+              className={`flex items-center justify-center gap-3 md:justify-start rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
                 page === n.id
                   ? "bg-vault-accent/15 text-vault-accent"
                   : "text-vault-muted hover:bg-vault-panel2 hover:text-vault-text"
               }`}
             >
               {n.icon}
-              {n.label}
+              <span className="hidden md:inline">{n.label}</span>
             </button>
           ))}
         </nav>
-        <div className="mt-auto p-4 text-xs text-vault-muted">
+        <div className="mt-auto hidden p-4 md:block text-xs text-vault-muted">
           Distributed game storage
         </div>
       </aside>
 
       <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-6xl p-6">
+        <div className="mx-auto max-w-6xl p-4 md:p-6">
           {page === "games" && <GamesPage />}
+          {page === "installers" && <InstallersPage />}
           {page === "transfers" && <TransfersPage />}
           {page === "peers" && <PeersPage />}
           {page === "folders" && <FoldersPage />}
